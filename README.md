@@ -42,7 +42,7 @@ When there's a newer version, an Update button shows up on the first screen. It 
 
 ## If something goes wrong
 
-- **It can't connect.** Check that you're both online, that the movie is still open on the first computer, and that the whole code was copied. If it still fails, try without a VPN, or on another network. Work and school networks often block this kind of connection.
+- **It can't connect.** Check that you're both online, that the movie is still open on the first computer, and that the whole code was copied. If it still fails, try without a VPN, or on another network. Work and school networks often block this kind of connection, and so do security features of some routers and internet providers, such as Spectrum's Security Shield. Allow `iroh.link` there, or turn the feature off while you watch.
 - **It keeps stopping to load.** The upload is probably too slow for this movie. Close other uploads and video calls, use a network cable or move closer to the Wi-Fi, or pick a smaller version of the movie.
 - **The Mac asks for permission** to find devices on your local network or to read a folder. Choose Allow, so it can reach your friend and open the movie.
 - **It isn't in the apps menu on Linux.** Log out and back in, or run `~/.local/bin/byte-stream` in a terminal.

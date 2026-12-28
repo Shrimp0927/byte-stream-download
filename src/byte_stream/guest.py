@@ -16,7 +16,7 @@ from . import __version__
 from . import code as codes
 from .download import Download, spare_memory
 from .media_server import MediaServer
-from .network import ALPN, Control, Network, log, public, route, why
+from .network import BLOCKED, Control, Network, log, route, why
 from .sync import State
 
 SILENCE = 6  # seconds without a word before trying a new connection
@@ -85,6 +85,8 @@ class Guest:
                 await asyncio.sleep(1)
             except Exception:
                 if time.monotonic() - started > 40:
+                    if await self.network.blocked():
+                        raise RoomError(BLOCKED) from None
                     raise RoomError(
                         "Couldn't reach your friend. Check the code, and that they still have the movie "
                         "open. If it keeps failing, one of you could try another network."
@@ -171,8 +173,7 @@ class Guest:
 
     async def _connect(self, seconds: float = 15) -> dict:
         async with asyncio.timeout(seconds):
-            peer = public(codes.key(self.code, "host"))
-            connection = await self.endpoint.connect(await self.network.address(peer), ALPN)
+            connection = await self.network.connect(self.endpoint, self.code)
             try:
                 control = Control(connection, await connection.open_bi())
                 await control.prioritize()
@@ -328,8 +329,7 @@ class Guest:
     async def _add_connection(self) -> bool:
         try:
             async with asyncio.timeout(5):
-                peer = public(codes.key(self.code, "host"))
-                connection = await self.endpoint.connect(await self.network.address(peer), ALPN)
+                connection = await self.network.connect(self.endpoint, self.code)
                 control = Control(connection, await connection.open_bi())
                 await control.send(t="extra", client=self.client)
                 await control.receive()

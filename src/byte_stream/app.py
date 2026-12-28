@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from functools import partial
@@ -923,7 +924,7 @@ class MainWindow(QMainWindow):
         self._go_home("Your friend closed the movie.")
 
     def _on_problem(self, text: str) -> None:
-        self._note(text, 6)
+        self._note(text, max(6, len(text) / 12))  # long enough to read it
 
     def _on_invite(self, code: str) -> None:
         self.page.code.setText(code)
@@ -1168,7 +1169,7 @@ class MainWindow(QMainWindow):
         self.page.show_friend(self.friend_here, text)
 
     def _note(self, text: str, seconds: float = 3.5) -> None:
-        self.page.note.setText(text)
+        self.page.note.setText(textwrap.fill(text, 64))
         self.page.note.show()
         self._note_timer.start(round(seconds * 1000))
 

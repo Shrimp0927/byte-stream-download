@@ -35,7 +35,7 @@ class Host:
         self.code = codes.create()
         self.playback = Playback()
         self.guest: Guest | None = None
-        self.endpoint = None
+        self.endpoints = []  # all the ways to find us
         self._file = MovieFile(path, os.O_RDONLY)
         self._tasks: set[asyncio.Task] = set()
         self._route = None
@@ -46,9 +46,11 @@ class Host:
 
     async def open(self) -> None:
         self._spawn(self._watch_sleep())
-        self.endpoint = await self.network.bind(codes.key(self.code, "host"))
-        await self.network.online(self.endpoint)
-        self._spawn(self._accept())
+        self.endpoints = await self.network.listen(self.code)
+        for endpoint in self.endpoints:
+            self._spawn(self._accept(endpoint))
+            self._spawn(self._drop_if_unreachable(endpoint))
+        await self.network.online(self.endpoints)
 
     async def close(self) -> None:
         guest, self.guest = self.guest, None
@@ -57,8 +59,7 @@ class Host:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        if self.endpoint:
-            await self.endpoint.close()
+        await asyncio.gather(*(endpoint.close() for endpoint in self.endpoints))
         await self._file.close()
 
     def act(self, action: str, position: float | None = None, who: str = "host") -> None:
@@ -102,8 +103,17 @@ class Host:
                 self._broadcast()
             await asyncio.sleep(1)
 
-    async def _accept(self) -> None:
-        while incoming := await self.endpoint.accept_next():
+    async def _drop_if_unreachable(self, endpoint) -> None:
+        """A server that this network blocks would be tried again for hours."""
+        try:
+            await self.network.online([endpoint], 60)
+        except TimeoutError:
+            if endpoint is not self.endpoints[0]:
+                self.endpoints.remove(endpoint)
+                await endpoint.close()
+
+    async def _accept(self, endpoint) -> None:
+        while incoming := await endpoint.accept_next():
             self._spawn(self._welcome(incoming))
 
     async def _welcome(self, incoming) -> None:

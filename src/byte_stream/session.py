@@ -11,7 +11,7 @@ from . import code as codes
 from .guest import Guest, RoomError, cache_folder
 from .host import Host
 from .media_server import MOVIE_TYPES
-from .network import Network
+from .network import BLOCKED, Network
 
 
 class Session:
@@ -143,6 +143,8 @@ class Session:
         try:
             await room.open()
         except Exception:
+            if await room.network.blocked():
+                return emit("problem", BLOCKED)
             emit("problem", "Couldn't create an invite. Check your internet connection, then open the movie again.")
         else:
             emit("invite", room.code)

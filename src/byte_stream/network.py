@@ -6,12 +6,23 @@ routers. If that is impossible it falls back to an encrypted public relay.
 
 import asyncio
 import json
+import socket
+import ssl
 import sys
 import time
+from urllib.parse import urlsplit
 
-from iroh import Endpoint, EndpointAddr, EndpointId, EndpointOptions, SecretKey
+from iroh import (
+    Endpoint, EndpointAddr, EndpointId, EndpointOptions, RelayMap, RelayMode, SecretKey, preset_minimal,
+)
+
+from . import code as codes
 
 ALPN = b"byte-stream/1"
+BLOCKED = (
+    "Your network blocks the servers that help you find each other. Look for a security feature "
+    "in your router or your internet provider's app, or try another network."
+)
 MAX_MESSAGE = 64 * 1024
 
 
@@ -33,17 +44,93 @@ def why(error: BaseException, connection) -> str:
 
 
 class Network:
-    """Reaches people over the internet. Tests swap in one that stays local."""
+    """Reaches people over the internet. Tests swap in one that stays local.
 
-    async def bind(self, key: bytes) -> Endpoint:
-        return await Endpoint.bind(EndpointOptions(secret_key=key, alpns=[ALPN]))
+    A public lookup server knows where the host is, and public relays pass on
+    the first messages. Some internet providers and routers block a few of
+    those. So the host also waits at every relay, under a separate identity for
+    each, and the guest tries them all. One that both can reach is enough."""
 
-    async def online(self, endpoint: Endpoint) -> None:
-        async with asyncio.timeout(20):
-            await endpoint.online()
+    def relays(self) -> RelayMap:
+        return RelayMode.default_mode().relay_map()
 
-    async def address(self, peer: EndpointId) -> EndpointAddr:
-        return EndpointAddr(peer, None, [])
+    async def bind(self, key: bytes, relay: str | None = None) -> Endpoint:
+        """With a `relay` it can only be found there."""
+        if relay is None:
+            return await Endpoint.bind(EndpointOptions(secret_key=key, alpns=[ALPN]))
+        only = RelayMap.empty()
+        only.insert(self.relays().get(relay))
+        return await Endpoint.bind(EndpointOptions(
+            preset=preset_minimal(), relay_mode=RelayMode.custom(only), secret_key=key, alpns=[ALPN]))
+
+    async def listen(self, code: str) -> list[Endpoint]:
+        relays = [None, *self.relays().urls()]
+        return list(await asyncio.gather(*(self.bind(host_key(code, relay), relay) for relay in relays)))
+
+    async def online(self, endpoints: list[Endpoint], seconds: float = 20) -> None:
+        """Returns once a guest can find one of them."""
+        async with asyncio.timeout(seconds):
+            await first(endpoint.online() for endpoint in endpoints)
+
+    async def addresses(self, code: str) -> list[EndpointAddr]:
+        relays = self.relays().urls()
+        host = public(host_key(code, None))
+        return [
+            EndpointAddr(host, None, []),
+            *(EndpointAddr(public(host_key(code, relay)), relay, []) for relay in relays),
+            # Hosts before 0.7.1 have one identity, and wait at just one of these.
+            *(EndpointAddr(host, relay, []) for relay in relays),
+        ]
+
+    async def connect(self, endpoint: Endpoint, code: str):
+        """Tries every way to the host at once. The first to answer wins."""
+        return await first((endpoint.connect(address, ALPN) for address in await self.addresses(code)),
+                           lambda connection: connection.close(0, b""))
+
+    async def blocked(self) -> bool:
+        """Whether this network cuts us off from most of the servers. Being
+        offline doesn't count."""
+        async def cut_off(relay: str) -> bool:
+            try:
+                async with asyncio.timeout(6):
+                    _, writer = await asyncio.open_connection(urlsplit(relay).hostname.rstrip("."), 443, ssl=True)
+                writer.close()
+            except (ssl.SSLCertVerificationError, socket.gaierror):
+                return False  # an answer we can't check on this computer, or no internet at all
+            except OSError:
+                return True
+            return False
+
+        answers = await asyncio.gather(*(cut_off(relay) for relay in self.relays().urls()))
+        return sum(answers) > len(answers) / 2
+
+
+def host_key(code: str, relay: str | None) -> bytes:
+    return codes.key(code, f"host at {relay}" if relay else "host")
+
+
+async def first(works, drop=lambda result: None):
+    """The first result there is. Others that still come are handed to `drop`."""
+    tries = {asyncio.ensure_future(work) for work in works}
+    error = ConnectionError("Nothing to try")
+
+    def late(one: asyncio.Future) -> None:
+        if not one.cancelled() and not one.exception():
+            drop(one.result())
+
+    try:
+        while tries:
+            done, tries = await asyncio.wait(tries, return_when=asyncio.FIRST_COMPLETED)
+            good = [one for one in done if not one.exception()]
+            if good:
+                tries.update(good[1:])
+                return good[0].result()
+            error = done.pop().exception()
+        raise error
+    finally:
+        for one in tries:
+            one.add_done_callback(late)
+            one.cancel()
 
 
 def public(key: bytes) -> EndpointId:
