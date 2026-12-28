@@ -97,3 +97,15 @@ def test_a_failed_install_is_reported(shelf):
     found.check(), wait(news, 1)
     found.start()
     assert wait(news, 2)[1] == ("failed", updates.FAILED)
+
+
+def test_it_looks_again_until_there_is_something(shelf, tmp_path, monkeypatch):
+    monkeypatch.setattr(updates, "CHECK_AGAIN", 200)
+    offer, wait = shelf
+    found, news = offer(version=updates.__version__)
+    found.check()
+    assert wait(news, 1, 0.5) == []
+    latest = tmp_path / "site/latest.json"
+    latest.write_text(latest.read_text().replace(updates.__version__, "99.0"))
+    assert wait(news, 1, 3) == [("available", "99.0")]
+    assert len(wait(news, 2, 0.6)) == 1  # said once

@@ -17,6 +17,7 @@ from iroh import (
 )
 
 from . import code as codes
+from . import stun
 
 ALPN = b"byte-stream/1"
 BLOCKED = (
@@ -56,12 +57,24 @@ class Network:
 
     async def bind(self, key: bytes, relay: str | None = None) -> Endpoint:
         """With a `relay` it can only be found there."""
-        if relay is None:
-            return await Endpoint.bind(EndpointOptions(secret_key=key, alpns=[ALPN]))
-        only = RelayMap.empty()
-        only.insert(self.relays().get(relay))
-        return await Endpoint.bind(EndpointOptions(
-            preset=preset_minimal(), relay_mode=RelayMode.custom(only), secret_key=key, alpns=[ALPN]))
+        options = {"secret_key": key, "alpns": [ALPN]}
+        if relay:
+            only = RelayMap.empty()
+            only.insert(self.relays().get(relay))
+            options |= {"preset": preset_minimal(), "relay_mode": RelayMode.custom(only)}
+        # Routers give each local port an address of its own, so iroh has to use the port we asked about.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("0.0.0.0", 0))
+            port = sock.getsockname()[1]
+            outside = await stun.outside_address(sock)
+        if outside:
+            try:
+                endpoint = await Endpoint.bind(EndpointOptions(**options, bind_addr=f"0.0.0.0:{port}"))
+                await endpoint.add_external_addr(outside)
+                return endpoint
+            except Exception as error:
+                log(f"Can't use the public address: {error}")
+        return await Endpoint.bind(EndpointOptions(**options))
 
     async def listen(self, code: str) -> list[Endpoint]:
         relays = [None, *self.relays().urls()]

@@ -22,6 +22,7 @@ from .guest import cache_folder
 from .network import log
 
 SOURCE = "https://raw.githubusercontent.com/Shrimp0927/byte-stream-download/main/"
+CHECK_AGAIN = 5 * 60_000  # milliseconds
 BIGGEST = 200_000_000
 FAILED = "The update didn't work, so you still have the version you had. Try again later."
 
@@ -52,8 +53,15 @@ class Updates(QObject):
         self._folder = cache_folder() / "update"
         self._timer = QTimer(self, interval=300)
         self._timer.timeout.connect(self._look_at_installer)
+        self._again = QTimer(self, interval=CHECK_AGAIN)
+        self._again.timeout.connect(self.check)
 
     def check(self) -> None:
+        """Looks now, and every few minutes until there is something. GitHub
+        shows a new version up to five minutes late."""
+        self._again.start()
+        if self._latest or self._reply:
+            return
         self._get("latest.json", self._compare, lambda why: log(f"Couldn't check for updates: {why}"))
 
     def start(self) -> None:
