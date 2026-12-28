@@ -1,10 +1,21 @@
 """The shared playback state. The host owns it; the guest gets copies."""
 
+import math
 import time
 
 from .sync import State
 
 ASLEEP = 5  # seconds between beats
+ACTIONS = ("play", "pause", "seek", "audio")
+
+
+def makes_sense(action, position) -> bool:
+    """For what comes from the other computer."""
+    if action not in ACTIONS:
+        return False
+    if position is None:
+        return action in ("play", "pause")
+    return math.isfinite(position) and position >= 0
 
 
 class Playback:
@@ -21,6 +32,7 @@ class Playback:
         self.actor = None
         self.action = None
         self.count = 0
+        self.audio: int | None = None
         self._interrupted = None  # the count when someone dropped out of a playing movie
         self._beat = time.time()
 
@@ -37,14 +49,20 @@ class Playback:
     def state(self) -> State:
         return State(
             self.playing, self.playing and not self.waiting, self.position, self.at,
-            self.epoch, tuple(sorted(self.waiting)), self.actor, self.action, self.count,
+            self.epoch, tuple(sorted(self.waiting)), self.actor, self.action, self.count, self.audio,
         )
 
     # `lead` delays a start by a moment, so both sides hear of it in time.
 
     def act(self, who: str, action: str, position: float | None, lead: float = 0) -> None:
+        """For "audio", the position is the number of the track. Everyone starts
+        again from the same spot, so that the switch happens at the same moment."""
         with _Change(self, lead):
-            if action == "pause":
+            if action == "audio":
+                self.audio = int(position)
+                self.epoch += 1
+                self.waiting = set(self.people)
+            elif action == "pause":
                 self.playing = False
                 if position is not None:
                     self.position = position

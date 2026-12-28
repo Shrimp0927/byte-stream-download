@@ -114,8 +114,30 @@ class Driver(QObject):
             code=page.code.text() if page.copy.isEnabled() else "", friend=page.friend.text(),
             note=page.note.text() if page.note.isVisible() else "",
             hold=page.hold.text() if page.hold.isVisible() else "",
+            audio=self.audio(), subtitle=window.movie._sink.subtitleText(),
+            choice=page.tracks.isVisible(),
             buffer=[window.buffer.ahead, window.buffer.complete, window.buffer.speed],
         )
+
+    def audio(self):
+        """The number of the audio track that is really playing."""
+        movie = self.window.movie
+        if movie._player is movie._qt_player:
+            return movie._player.activeAudioTrack()
+        return movie._player._decoder.audio if movie._player._decoder else None
+
+    def pick(self, part, number):
+        """Chooses from the menu: the audio, or the subtitles, where 0 is off."""
+        self.window.page.tracks.click()
+        menu, sections = self.window.page.menu, []
+        for action in menu.actions():
+            if not action.isCheckable() and action.text():
+                sections.append([])
+            elif action.text():
+                sections[-1].append(action)
+        action = sections[part][number]
+        self.answer(text=action.text(), usable=action.isEnabled())
+        QTimer.singleShot(400, lambda: (action.trigger(), menu.hide()))
 
     def sample(self, seconds):
         """The position 25 times a second, plus every picture as it is handed to the screen."""

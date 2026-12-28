@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __version__
 from . import code as codes
-from .download import Download
+from .download import Download, spare_memory
 from .media_server import MediaServer
 from .network import ALPN, Control, Network, log, public, route, why
 from .sync import State
@@ -25,6 +25,7 @@ MAX_CONNECTIONS = 8
 SPARE_DISK = 200_000_000
 CRASH_NOTICED = 12  # seconds until the host surely gives away the seat of a dead connection
 ASLEEP = 5
+LOW_DISK = "Your disk is too full for the whole movie, so jumps may take longer to load."
 
 
 class RoomError(Exception):
@@ -56,6 +57,7 @@ class Guest:
         self._busy: dict = {}  # connection -> number of blocks on their way
         self._width = 1.0  # how many of those connections to use
         self._folder: Path | None = None
+        self._in_memory = False
         self._running: asyncio.Task | None = None
         self._state: State | None = None
         self._offset = 0.0  # the host's clock minus ours
@@ -91,15 +93,23 @@ class Guest:
         name, size = str(movie["name"])[:300], movie["size"]
         if not isinstance(size, int) or size <= 0:
             raise RoomError("Your friend's movie can't be read.")
-        cache_folder().mkdir(parents=True, exist_ok=True)
-        self._folder = Path(tempfile.mkdtemp(prefix="movie-", dir=cache_folder()))
-        if shutil.disk_usage(self._folder).free < size + SPARE_DISK:
-            raise RoomError(f"Not enough free disk space. This movie needs {size / 1e9:.1f} GB while you watch.")
-        self.download = Download(self._folder / "movie", size, self._disk_failed)
+        self.download = self._make_download(size)
         self.server = MediaServer(self.download, name)
         url = await self.server.start()
         self._running = asyncio.create_task(self._run())
         return {"role": "guest", "name": name, "size": size, "url": url, "version": str(movie.get("version", ""))[:20]}
+
+    def _make_download(self, size: int) -> Download:
+        try:
+            cache_folder().mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(cache_folder()).free < size + SPARE_DISK:
+                raise OSError("Not enough free space")
+            self._folder = Path(tempfile.mkdtemp(prefix="movie-", dir=cache_folder()))
+            return Download(self._folder / "movie", size, self._disk_failed, spare_memory())
+        except OSError as error:
+            log(f"Keeping the movie in memory: {error}")
+            self._in_memory = True
+            return Download(None, size, memory=spare_memory())
 
     async def close(self) -> None:
         if self._running:
@@ -132,13 +142,16 @@ class Guest:
         state = self._state
         if not state:
             return
+        audio = state.audio
+        if action == "audio":
+            audio, position = position, None
         if position is None:
             position = state.now(time.time() + self._offset)
         # Below zero, so that it never looks like one of the host's own.
         self._state = dataclasses.replace(
-            state, playing=action == "play" or (action == "seek" and state.playing), running=False,
-            position=position, epoch=-n if action == "seek" else state.epoch, waiting=("host",),
-            actor="guest", action=action, count=-n)
+            state, playing=action == "play" or (action != "pause" and state.playing), running=False,
+            position=position, epoch=-n if action in ("seek", "audio") else state.epoch, waiting=("host",),
+            actor="guest", action=action, count=-n, audio=audio)
         self._emit_state()
 
     def ready(self, epoch: int) -> None:
@@ -174,6 +187,8 @@ class Guest:
 
     async def _run(self) -> None:
         """Lives through as many connections as it takes."""
+        if self._in_memory:
+            self.emit("problem", LOW_DISK)
         while True:
             self._samples.clear()
             self._route = None
@@ -244,7 +259,8 @@ class Guest:
                 self._post(t="late", base=self._base, presses=self._presses)
             if self._presses and self._state and self._state.count < 0:
                 return  # the answer to those presses is on its way
-            self._state = State(**fields)
+            audio = message.get("audio")
+            self._state = State(**fields, audio=audio if type(audio) is int and audio >= 0 else None)
             self._seen = self._state.count
             self._emit_state()
         elif message["t"] == "pong":
@@ -337,4 +353,5 @@ class Guest:
                 self._busy[connection] -= 1
 
     def _disk_failed(self, error: OSError) -> None:
-        self.emit("error", "Couldn't save the movie to disk. Is the disk full?")
+        log(f"Going on in memory, as the disk failed: {error}")
+        self.emit("problem", LOW_DISK)

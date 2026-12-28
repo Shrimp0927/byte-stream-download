@@ -26,8 +26,9 @@ class State:
     epoch: int = 0  # changes on every seek
     waiting: tuple[str, ...] = ()  # "host" and/or "guest": who isn't ready yet
     actor: str | None = None  # who pressed something last: "host" or "guest"
-    action: str | None = None  # "play", "pause" or "seek"
+    action: str | None = None  # "play", "pause", "seek" or "audio"
     count: int = 0  # how many times anyone pressed something
+    audio: int | None = None  # the audio track someone chose
 
     def now(self, time: float) -> float:
         return self.position + max(0.0, time - self.at) if self.running else self.position

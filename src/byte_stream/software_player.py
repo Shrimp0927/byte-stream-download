@@ -19,8 +19,11 @@ import numpy as np
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaPlayer, QVideoFrame, QVideoFrameFormat
 
+from .tracks import default_audio, is_text, plain
+
 PICTURES = 12  # decoded ahead, if there is sound for as long
 MOST_PICTURES = 48
+MOST_SUBTITLES = 3  # at the same time
 SOUND = 0.6  # seconds decoded ahead
 SOUND_RATE = 48000
 SOUND_BUFFER = 0.2
@@ -101,11 +104,13 @@ class HttpFile(io.RawIOBase):
 class Decoder(threading.Thread):
     """Decodes from one position onward until stopped. A seek starts a new one."""
 
-    def __init__(self, url: QUrl, start: float):
+    def __init__(self, url: QUrl, start: float, audio: int | None = None):
         super().__init__(name="decoder", daemon=True)
         self.url, self.start_at = url, start
+        self.audio = audio  # the number of the track, or None for the movie's own choice
         self.pictures: deque[QVideoFrame] = deque()
         self.sounds: deque[tuple[float, np.ndarray]] = deque()
+        self.subtitles: dict[int, deque[tuple[float, float, str]]] = {}  # of all tracks: from, until, text
         self.duration = 0.0
         self.done = False
         self.error = ""
@@ -139,8 +144,15 @@ class Decoder(threading.Thread):
         picture = movie.streams.video[0]
         picture.codec_context.thread_type = "AUTO"
         streams = [picture]
-        if movie.streams.audio and movie.streams.audio[0].codec_context:
-            streams.append(movie.streams.audio[0])
+        number = self.audio
+        if number is None or number >= len(movie.streams.audio):
+            number = default_audio(movie)
+        has_sound = bool(movie.streams.audio) and movie.streams.audio[number].codec_context is not None
+        if has_sound:
+            streams.append(movie.streams.audio[number])
+        texts = {stream.index: n for n, stream in enumerate(movie.streams.subtitles) if is_text(stream)}
+        self.subtitles = {n: deque() for n in texts.values()}
+        streams += [movie.streams[index] for index in texts]
         resampler = av.AudioResampler("flt", "stereo", SOUND_RATE)
         began = (movie.start_time or 0) / av.time_base
         duration = (movie.duration or 0) / av.time_base
@@ -157,6 +169,9 @@ class Decoder(threading.Thread):
                 frames = packet.decode()
             except av.error.InvalidDataError:
                 continue  # a damaged spot
+            if packet.stream.index in texts:
+                self._add_subtitle(self.subtitles[texts[packet.stream.index]], packet, frames, began)
+                continue
             for frame in frames:
                 if frame.time is None:
                     continue
@@ -172,12 +187,19 @@ class Decoder(threading.Thread):
                 else:
                     for part in resampler.resample(frame):
                         self._add_sound(at, part)
-            while self._enough(len(streams) > 1) and not self._stopped.wait(0.01):
+            while self._enough(has_sound) and not self._stopped.wait(0.01):
                 pass
         if not any_picture:
             raise ValueError("No picture could be decoded")
         if shown and not self.pictures:  # a start at the very end
             self.pictures.append(to_qt(*shown))
+
+    def _add_subtitle(self, track: deque, packet, parts, began: float) -> None:
+        text = "\n".join(plain(part.ass.decode(errors="replace").split(",", 8)[-1]) for part in parts if part.ass)
+        if text.strip() and packet.pts is not None:
+            start = float(packet.pts * packet.time_base) - began
+            # Without a length, a few seconds are enough to read it.
+            track.append((start, start + (float(packet.duration * packet.time_base) if packet.duration else 4), text))
 
     def _add_sound(self, at: float, part) -> None:
         samples = part.to_ndarray().reshape(-1, 2)
@@ -231,6 +253,8 @@ class SoftwarePlayer(QObject):
         self._state = QMediaPlayer.StoppedState
         self._rate = 1.0
         self._duration = 0.0
+        self.audio_track: int | None = None  # from the next seek on
+        self._subtitles = -1
         self._timer = QTimer(self, interval=5, timerType=Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
         self._speaker = Speaker(audio)
@@ -263,16 +287,22 @@ class SoftwarePlayer(QObject):
     def stop(self) -> None:
         self._timer.stop()
         self._state = QMediaPlayer.StoppedState
+        self._sink.setSubtitleText("")
         if self._decoder:
             self._decoder.stop()
             self._decoder = None
         self._reset(0.0)
 
+    def show_subtitles(self, track: int) -> None:
+        """-1 turns them off."""
+        self._subtitles = track
+        self._show_subtitle()
+
     def setPosition(self, milliseconds: int) -> None:
         if self._decoder:
             self._decoder.stop()
         self._reset(milliseconds / 1000)
-        self._decoder = Decoder(self._url, self._at)
+        self._decoder = Decoder(self._url, self._at, self.audio_track)
         self._decoder.start()
 
     def position(self) -> int:
@@ -351,6 +381,18 @@ class SoftwarePlayer(QObject):
     def _show(self, picture: QVideoFrame) -> None:
         self._shown_until = picture.endTime() / 1e6
         self._sink.setVideoFrame(picture)
+        self._show_subtitle()
+
+    def _show_subtitle(self) -> None:
+        """What goes with the picture on screen."""
+        track = self._decoder.subtitles.get(self._subtitles) if self._decoder else None
+        if not track:
+            return self._sink.setSubtitleText("")
+        at = self._now() if self._shown_until is None else self._shown_until
+        while track and track[0][1] <= at:
+            track.popleft()
+        due = dict.fromkeys(text for start, end, text in tuple(track) if start < at < end)
+        self._sink.setSubtitleText("\n".join(list(due)[-MOST_SUBTITLES:]))
 
 
 class Speaker:

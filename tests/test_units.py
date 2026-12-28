@@ -6,7 +6,7 @@ import pytest
 from byte_stream import code
 from byte_stream.download import BLOCK, Download
 from byte_stream.media_server import MediaServer, parse_range
-from byte_stream.playback import Playback
+from byte_stream.playback import Playback, makes_sense
 from byte_stream.sync import Buffer, Follower, Player, State
 
 
@@ -66,6 +66,54 @@ def test_the_movie_pauses_when_the_friend_is_gone():
     assert not room.state().playing and room.state().waiting == ()
 
 
+@pytest.mark.parametrize("who", ["host", "guest"])
+def test_another_audio_track_starts_everyone_again_from_the_same_spot(who):
+    room = Playback()
+    room.join()
+    room.act("host", "seek", 42)
+    room.act("host", "play", None)
+    room.ready("host", 1), room.ready("guest", 1)
+    assert room.state().running and room.state().audio is None
+    room.act(who, "audio", 1.0)
+    state = room.state()
+    assert state.audio == 1 and isinstance(state.audio, int)
+    assert (state.epoch, state.count, state.actor, state.action) == (2, 3, who, "audio")
+    assert state.playing and not state.running and state.waiting == ("guest", "host")
+    assert state.position == pytest.approx(42, abs=0.1)
+    assert not room.ready("host", 1)
+    room.ready("host", 2), room.ready("guest", 2)
+    assert room.state().running
+
+
+def test_another_audio_track_does_not_start_a_paused_movie():
+    room = Playback()
+    room.act("host", "pause", 7.5)
+    room.act("host", "audio", 0)
+    assert (room.state().audio, room.state().playing, room.state().position) == (0, False, 7.5)
+
+
+def test_the_audio_track_stays_until_someone_chooses_another():
+    room = Playback()
+    room.join()
+    room.act("guest", "audio", 2)
+    room.act("host", "seek", 10)
+    room.act("host", "play", None)
+    room.leave()
+    room.join(back=True)
+    assert room.state().audio == 2
+    room.act("host", "audio", 0)
+    assert room.state().audio == 0
+
+
+@pytest.mark.parametrize("action, position, expected", [
+    ("audio", 0, True), ("audio", 1, True), ("seek", 4.5, True), ("play", None, True), ("pause", 3, True),
+    ("audio", None, False), ("seek", None, False), ("audio", -1, False), ("audio", float("nan"), False),
+    ("audio", float("inf"), False), ("play", -1, False), ("subtitles", 1, False), (None, 1, False),
+])
+def test_what_makes_sense(action, position, expected):
+    assert makes_sense(action, position) is expected
+
+
 MOVIE = 100_000_000  # bytes, 100 s
 
 
@@ -82,6 +130,13 @@ def test_follower_seeks_first_then_reports_ready():
     f.state = State(position=30, epoch=1, waiting=("guest",))
     assert f.step(0, Player(0, 100, True)).seek == 30
     assert not f.step(0, Player(0, 100, False)).ready
+    assert f.step(0, Player(30, 100, True)).ready
+
+
+def test_follower_seeks_in_place_for_another_audio_track():
+    f = follower(playing=True, running=True, position=30, epoch=1, count=1)
+    f.state = State(playing=True, position=30, epoch=2, count=2, audio=1, waiting=("guest", "host"))
+    assert f.step(0, Player(30, 100, True)).seek == 30
     assert f.step(0, Player(30, 100, True)).ready
 
 
@@ -201,17 +256,101 @@ async def test_download_recovers_from_failures_and_reconnects(tmp_path):
     await download.close()
 
 
-async def test_download_reports_a_full_disk(tmp_path, monkeypatch):
-    errors = []
-    download = Download(tmp_path / "movie", BLOCK, errors.append)
-    monkeypatch.setattr(download._file, "_write", lambda *a: (_ for _ in ()).throw(OSError(28, "No space left")))
+def low_disk(data, room, path=None, **options):
+    """A download that may keep `room` blocks in memory, and what it asked for."""
+    asked = []
 
     async def fetch(index, urgent):
-        return bytes(BLOCK)
+        asked.append(index)
+        await asyncio.sleep(0)
+        return data[index * BLOCK : (index + 1) * BLOCK]
 
+    download = Download(path, len(data), memory=room * BLOCK, **options)
     download.connect(fetch)
-    await asyncio.sleep(0.05)
-    assert errors
+    return download, asked
+
+
+async def settle(download):
+    """Until nothing more is on its way."""
+    for _ in range(500):
+        await asyncio.sleep(0.002)
+        if not download._active:
+            return
+    raise AssertionError("It never stops fetching")
+
+
+async def test_in_memory_a_long_movie_plays_through_in_little_room():
+    data = movie(400 * BLOCK)[: 400 * BLOCK - 9]
+    download, asked = low_disk(data, 64)
+    for index in range(400):
+        assert await download.read(index * BLOCK, BLOCK) == data[index * BLOCK : (index + 1) * BLOCK]
+        assert len(download._blocks) <= 64
+        assert max(asked) < index + 64
+    assert sorted(asked) == list(range(400))  # each block once: nothing was dropped too early
+    await download.close()
+
+
+async def test_in_memory_it_stops_when_full_and_that_is_enough_to_start():
+    download, asked = low_disk(movie(1000 * BLOCK)[: 1000 * BLOCK], 64)
+    await download.read(0, 10)
+    await settle(download)
+    assert len(asked) == 48
+    assert download.buffer().complete
+    # Even for a movie so big that twenty seconds of it would never fit.
+    f = Follower("guest", 1000 * BLOCK)
+    f.state = State(playing=True, waiting=("guest",))
+    f.step(0, Player(0, 20, True), download.buffer())
+    assert f.step(1, Player(0, 20, True), download.buffer()).ready
+    # It goes on once a good part of that has been played.
+    for index in range(8):
+        await download.read(index * BLOCK, BLOCK)
+    assert not download._active
+    for index in range(8, 16):
+        await download.read(index * BLOCK, BLOCK)
+    assert download._active
+    await download.close()
+
+
+async def test_in_memory_jumps_work_and_both_ends_stay():
+    data = movie(1000 * BLOCK)[: 1000 * BLOCK]
+    download, asked = low_disk(data, 64)
+    for index in (0, 999, 998, 997, 996, 500, 100, 900, 501, 100):
+        assert await download.read(index * BLOCK + 3, 50) == data[index * BLOCK + 3 : index * BLOCK + 53]
+        await settle(download)
+        assert len(download._blocks) <= 64
+    asked.clear()
+    for index in (0, 996, 999):  # what a player reads whenever it opens the movie
+        await download.read(index * BLOCK, 50)
+    assert not {0, 996, 999} & set(asked)
+    await download.close()
+
+
+async def test_in_memory_the_cushion_counts_only_what_is_still_here():
+    download, _ = low_disk(movie(1000 * BLOCK)[: 1000 * BLOCK], 64)
+    for index in range(300):
+        await download.read(index * BLOCK, BLOCK)
+    await settle(download)
+    assert 36 * BLOCK <= download.buffer().ahead <= 64 * BLOCK
+    await download.close()
+
+
+async def test_when_the_disk_fills_up_it_goes_on_in_memory(tmp_path):
+    data = movie(300 * BLOCK)[: 300 * BLOCK]
+    failures = []
+    download, _ = low_disk(data, 64, tmp_path / "movie", on_disk_failure=failures.append)
+    write = download._file._write
+
+    def fill_up(offset, block):
+        if offset >= 100 * BLOCK:
+            raise OSError(28, "No space left")
+        write(offset, block)
+
+    download._file._write = fill_up
+    for index in range(300):
+        assert await asyncio.wait_for(download.read(index * BLOCK, BLOCK), 5) == data[index * BLOCK : (index + 1) * BLOCK]
+        assert len(download._blocks) <= 64
+    assert [error.errno for error in failures] == [28]
+    assert not (tmp_path / "movie").exists()  # the space is given back
     await download.close()
 
 

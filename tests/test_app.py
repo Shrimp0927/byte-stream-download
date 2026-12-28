@@ -61,9 +61,12 @@ class FakeSession:
         state = self.state
         changes = {"actor": actor or self.role, "action": action, "count": state.count + 1}
         now = state.now(time.time()) if position is None else position
-        if action == "seek" or (action == "play" and position is not None):
+        if action == "audio":
+            changes["audio"], position = position, None
+            now = state.now(time.time())
+        if action in ("seek", "audio") or (action == "play" and position is not None):
             changes["epoch"] = state.epoch + 1
-        playing = state.playing if action == "seek" else action == "play"
+        playing = state.playing if action in ("seek", "audio") else action == "play"
         waiting = (self.role,) if playing else ()
         self.update(playing=playing, running=False, position=now, waiting=waiting, **changes)
 
@@ -93,7 +96,8 @@ def until(condition, seconds=5.0):
     end = time.time() + seconds
     while not condition():
         assert time.time() < end, "took too long"
-        QTest.qWait(10)
+        QApplication.processEvents()
+        time.sleep(0.005)  # unlike qWait, this lets Python's other threads work
 
 
 @pytest.fixture(scope="session")

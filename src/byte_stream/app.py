@@ -2,17 +2,19 @@
 
 import ctypes
 import os
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
 
-from PySide6.QtCore import QMargins, QObject, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QMargins, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QActionGroup, QCursor, QGuiApplication, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaFormat, QMediaMetaData, QMediaPlayer
 from PySide6.QtQml import QQmlComponent
 from PySide6.QtQuickWidgets import QQuickWidget
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -33,8 +36,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .software_player import SoftwarePlayer
-from . import __version__
+from . import __version__, tracks
+from .software_player import HttpFile, SoftwarePlayer
 from .sync import Buffer, Follower, Player, State
 
 TICK = 100  # milliseconds between looks at the player
@@ -75,6 +78,12 @@ QSlider { background: transparent; min-height: 24px; }
 QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: #55ffffff; }
 QSlider::sub-page:horizontal { border-radius: 2px; background: #ffb454; }
 QSlider::handle:horizontal { width: 14px; margin: -5px 0; border-radius: 7px; background: #fff; }
+QMenu { background: #1d1d21; border: 1px solid #3a3a42; padding: 6px; }
+QMenu::item { padding: 6px 24px 6px 8px; border-radius: 6px; }
+QMenu::item:selected { background: #2f2f36; }
+QMenu::item:disabled { color: #a5a5b0; }
+QMenu::indicator { width: 16px; height: 16px; margin-left: 6px; }
+QMenu::separator { height: 1px; background: #3a3a42; margin: 6px 4px; }
 QToolTip { background: #1d1d21; border: 1px solid #3a3a42; padding: 4px; }
 """
 
@@ -97,6 +106,8 @@ ICONS = {
     'fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>',
     "muted": '<path d="M3 9v6h4l5 5V4L7 9z"/><path d="M16 9.5l5 5M21 9.5l-5 5" '
     'stroke="#fff" stroke-width="2" stroke-linecap="round"/>',
+    "tracks": '<path d="M4 4.5h16v12h-9l-4 4v-4H4z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>'
+    '<path d="M7.5 9h9M7.5 12.5h5" stroke="#fff" stroke-width="2"/>',
     "expand": '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="#fff" stroke-width="2"/>',
     "shrink": '<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5" fill="none" stroke="#fff" stroke-width="2"/>',
 }
@@ -126,6 +137,10 @@ def label(text: str = "", name: str = "") -> QLabel:
     return made
 
 
+def version_number(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", text)[:3])
+
+
 def restyle(widget: QWidget, **properties) -> None:
     for name, value in properties.items():
         widget.setProperty(name, value)
@@ -139,6 +154,7 @@ class Movie(QObject):
     ended = Signal()
     failed = Signal()
     silent = Signal()  # the picture is fine but the sound can't be decoded
+    _found = Signal(object, object)  # tracks, and the search that found them
 
     def __init__(self, parent: QObject):
         super().__init__(parent)
@@ -161,10 +177,15 @@ class Movie(QObject):
         self._qt_player.errorOccurred.connect(self._on_qt_error)
         self._software_player.mediaStatusChanged.connect(self._on_status)
         self._software_player.errorOccurred.connect(lambda *_: self.failed.emit())
-        self._output.property("videoSink").videoFrameChanged.connect(self._on_frame)
+        self._sink = self._output.property("videoSink")
+        self._sink.videoFrameChanged.connect(self._on_frame)
+        self._sink.subtitleTextChanged.connect(self._on_subtitle)
+        self._found.connect(self._on_found, Qt.QueuedConnection)
+        self._search: Search | None = None
         self._codec_missing = QTimer(self, singleShot=True)
         self._codec_missing.timeout.connect(self._use_software)
         self._reset()
+        self._reset_tracks()
 
     def _reset(self) -> None:
         self._codec_missing.stop()
@@ -177,8 +198,47 @@ class Movie(QObject):
         self._play_time = 0.0
         self.at_end = False
 
+    def _reset_tracks(self) -> None:
+        self.tracks = tracks.Tracks()
+        self.audio_track: int | None = None  # None for the movie's own choice...
+        self._own_audio = -1  # ...which Qt makes when it opens it
+        self.subtitles = -1  # off
+        self._apply_tracks()
+        if self._search:
+            self._search.stop()
+            self._search = None
+
+    def choose_audio(self, track: int | None) -> None:
+        """Follow it with a seek, which some movies need for the switch."""
+        self.audio_track = track
+        self._apply_tracks()
+
+    def choose_subtitles(self, track: int) -> None:
+        self.subtitles = track
+        self._apply_tracks()
+
+    def _apply_tracks(self) -> None:
+        if self._player is self._software_player:
+            self._player.audio_track = self.audio_track
+            self._player.show_subtitles(self.subtitles)
+            return
+        player, audio = self._qt_player, self._own_audio if self.audio_track is None else self.audio_track
+        if 0 <= audio < len(player.audioTracks()) and audio != player.activeAudioTrack():
+            player.setActiveAudioTrack(audio)
+        if self.subtitles < len(player.subtitleTracks()) and self.subtitles != player.activeSubtitleTrack():
+            player.setActiveSubtitleTrack(self.subtitles)
+
+    def _on_subtitle(self, text: str) -> None:
+        if (words := tracks.plain(text)) != text:
+            self._sink.setSubtitleText(words)
+
+    def _on_found(self, found, search) -> None:
+        if search is self._search:
+            self.tracks = found
+
     def load(self, url: str) -> None:
         self._reset()
+        self._reset_tracks()
         self._player = self._qt_player
         self._player.setPlaybackRate(1.0)
         self._player.setSource(QUrl(url))
@@ -193,6 +253,7 @@ class Movie(QObject):
         qt.setSource(QUrl())
         self._player.setSource(url)
         self._player.setPlaybackRate(rate)
+        self._apply_tracks()
         self.seek(self._target)
         if state == QMediaPlayer.PlayingState:
             self._player.play()
@@ -202,6 +263,7 @@ class Movie(QObject):
         self._player.setSource(QUrl())
         self._output.clearOutput()
         self._reset()
+        self._reset_tracks()
 
     @property
     def duration(self) -> float:
@@ -255,6 +317,7 @@ class Movie(QObject):
         self._picture_time = 0.0
         self._seek_time = self._play_time = time.time()
         self.at_end = False
+        self._sink.setSubtitleText("")  # Qt would leave it until the next one is due
         # The very last moment often has no picture of its own.
         self._player.setPosition(round(max(0.0, min(target, self.duration - 0.1) if self.duration else target) * 1000))
         if self._player.playbackState() == QMediaPlayer.StoppedState:
@@ -296,6 +359,13 @@ class Movie(QObject):
             self._settled = self.at_end = True
             self._position, self._since = self.duration, None
             self.ended.emit()
+        elif status == QMediaPlayer.LoadedMedia:
+            if self._own_audio < 0:  # Qt says this again after some pauses
+                self._own_audio = self._qt_player.activeAudioTrack()
+            self._apply_tracks()
+            if not self._search:
+                self._search = Search(self._player.source(), self._found.emit)
+                self._search.start()
         elif status == QMediaPlayer.InvalidMedia:
             self.failed.emit()
 
@@ -307,6 +377,37 @@ class Movie(QObject):
             self._codec_missing.start(3000 if self._player.source().isLocalFile() else 15000)
         elif error != QMediaPlayer.NoError:
             self.failed.emit()
+
+
+class Search(threading.Thread):
+    """Reads which tracks a movie has, which can take a moment over the network."""
+
+    def __init__(self, url: QUrl, tell):
+        super().__init__(name="tracks", daemon=True)
+        self._url, self._tell = url, tell
+        self._file: HttpFile | None = None
+        self._stopped = False
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._file:
+            self._file.abort()
+
+    def run(self) -> None:
+        try:
+            if self._url.isLocalFile():
+                source = self._url.toLocalFile()
+            else:
+                source = self._file = HttpFile(self._url.toString())
+            if not self._stopped:
+                found = tracks.read(source)
+                if not self._stopped:
+                    self._tell(found, self)
+        except Exception:
+            pass  # then there is no menu
+        finally:
+            if self._file:
+                self._file.abort()
 
 
 def stay_responsive() -> None:
@@ -541,6 +642,10 @@ class PlayerPage(QWidget):
         self.time = label("0:00")
         self.seek = Bar()
         self.duration = label("0:00")
+        self.tracks = icon_button("Audio and subtitles")
+        self.tracks.setIcon(icon("tracks"))
+        self.tracks.hide()  # until there is something to choose
+        self.menu = QMenu(self)
         self.mute = icon_button("Mute (M)")
         self.volume = Bar()
         self.volume.setFixedWidth(100)
@@ -549,7 +654,7 @@ class PlayerPage(QWidget):
         self.full = icon_button("Full screen (F)")
         self.bottom = QFrame(objectName="bottom")
         line = QHBoxLayout(self.bottom, contentsMargins=QMargins(12, 32, 12, 8), spacing=10)
-        for widget in (self.play, self.time, self.seek, self.duration, self.mute, self.volume, self.full):
+        for widget in (self.play, self.time, self.seek, self.duration, self.tracks, self.mute, self.volume, self.full):
             line.addWidget(widget, 1 if widget is self.seek else 0)
         for bar in (self.top, self.bottom):
             policy = bar.sizePolicy()
@@ -643,6 +748,7 @@ class MainWindow(QMainWindow):
         page.play.clicked.connect(self._toggle_play)
         page.seek.dragged.connect(lambda ms: page.time.setText(clock(ms / 1000)))
         page.seek.chosen.connect(lambda ms: self._seek(ms / 1000))
+        page.tracks.clicked.connect(self._choose_tracks)
         page.mute.clicked.connect(self._toggle_mute)
         page.volume.dragged.connect(self._set_volume)
         page.full.clicked.connect(self._toggle_full)
@@ -704,6 +810,7 @@ class MainWindow(QMainWindow):
         self.friend_here = False
         self.connected = True
         self.relayed = False
+        self.shares_audio = True  # not with a friend who has an older version
         self._aim: float | None = None  # where we asked to go, until the room answers
         self._aim_time = 0.0
         self._holding_since = 0.0
@@ -804,6 +911,7 @@ class MainWindow(QMainWindow):
         self._show_friend()
 
     def _on_version(self, theirs: str) -> None:
+        self.shares_audio = version_number(theirs) >= (0, 6)
         if theirs != __version__:
             self._note(f"Your friend has version {theirs} and you have {__version__}. It works best with the same one.", 8)
 
@@ -828,11 +936,18 @@ class MainWindow(QMainWindow):
     def _on_state(self, state: State) -> None:
         before, self.state = self.state, state
         self._aim = None
+        if self.role and state.audio != self.movie.audio_track:
+            self.movie.choose_audio(state.audio)
         if before and self.role and state.count != before.count and state.actor != self.role:
             if state.action == "seek":
                 self._note(f"Your friend jumped to {clock(state.position)}")
             elif state.action == "play":
                 self._note("Your friend pressed play")
+            elif state.action == "audio":
+                names = self.movie.tracks.audio
+                known = state.audio is not None and state.audio < len(names)
+                self._note(f"Your friend changed the audio to {names[state.audio]}" if known
+                           else "Your friend changed the audio")
             elif not self._is_end(state.position):  # the movie just ran out
                 self._note("Your friend paused")
         if self.role:
@@ -865,6 +980,44 @@ class MainWindow(QMainWindow):
 
     def _skip(self, seconds: float) -> None:
         self._seek((self.movie.position if self._aim is None else self._aim) + seconds)
+
+    def _choose_tracks(self) -> None:
+        menu, found = self.page.menu, self.movie.tracks
+        menu.clear()
+
+        def section(title, names, current, choose):
+            menu.addAction(title).setEnabled(False)
+            group = QActionGroup(menu)
+            for number, name in names:
+                action = menu.addAction(name.replace("&", "&&"))
+                action.setCheckable(True)
+                action.setChecked(number == current)
+                action.triggered.connect(lambda _on, number=number: choose(number))
+                group.addAction(action)
+
+        if len(found.audio) > 1:
+            current = found.default if self.movie.audio_track is None else self.movie.audio_track
+            title = "Audio, for both of you" if self.shares_audio else "Audio (your friend needs to update first)"
+            section(title, enumerate(found.audio), current, self._choose_audio)
+            for action in menu.actions():
+                action.setEnabled(self.shares_audio and action.isCheckable())
+        if len(found.audio) > 1 and found.subtitles:
+            menu.addSeparator()
+        if found.subtitles:
+            names = [(-1, "Off"), *enumerate(found.subtitles)]
+            section("Subtitles, only for you", names, self.movie.subtitles, self.movie.choose_subtitles)
+            for number, action in enumerate(menu.actions()[-len(found.subtitles):]):
+                if number in found.pictures:
+                    action.setText(action.text() + " (can't be shown)")
+                    action.setEnabled(False)
+        button, size = self.page.tracks, menu.sizeHint()
+        corner = button.mapToGlobal(QPoint(button.width() - size.width(), -size.height()))
+        menu.popup(corner)
+
+    def _choose_audio(self, track: int) -> None:
+        current = self.movie.tracks.default if self.movie.audio_track is None else self.movie.audio_track
+        if self._can_act and track != current:
+            self.session.act("audio", track)
 
     def _movie_ended(self) -> None:
         if self.role == "host" and self.state and self.state.playing:
@@ -910,6 +1063,7 @@ class MainWindow(QMainWindow):
             page.play.setIcon(icon("pause" if playing else "play"))
         page.seek.setMaximum(max(1, round(self.movie.duration * 1000)))
         page.duration.setText(clock(self.movie.duration))
+        page.tracks.setVisible(len(self.movie.tracks.audio) > 1 or bool(self.movie.tracks.subtitles))
         if self._aim is not None and now - self._aim_time > 3:
             self._aim = None
         if not page.seek.isSliderDown():
@@ -940,6 +1094,7 @@ class MainWindow(QMainWindow):
             or page.seek.isSliderDown()
             or page.volume.isSliderDown()
             or page.bottom.underMouse()
+            or page.menu.isVisible()
             or page.leave.underMouse()
             or page.friend.underMouse()
         )

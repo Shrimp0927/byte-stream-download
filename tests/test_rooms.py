@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import threading
 import time
 import urllib.request
@@ -80,6 +81,25 @@ def test_the_guest_gets_exactly_the_same_bytes(pair, film):
     assert guest.latest["route"] == "direct"
 
 
+@pytest.fixture
+def full_disk(monkeypatch):
+    usage = shutil.disk_usage("/")._replace(free=10_000_000)
+    monkeypatch.setattr("byte_stream.guest.shutil.disk_usage", lambda _: usage)
+    monkeypatch.setattr("byte_stream.guest.spare_memory", lambda: 8_000_000)
+
+
+def test_a_guest_with_a_full_disk_can_still_watch(full_disk, pair, film):
+    host, guest = pair
+    data = film.read_bytes()
+    url = guest.latest["opened"]["url"]
+    assert guest._room._folder is None
+    assert "disk is too full" in guest.until(lambda e: "problem" in e)["problem"]
+    assert fetch(url) == data
+    assert fetch(url, "15000000-15000999") == data[15_000_000:15_001_000]
+    assert fetch(url, "100-1099") == data[100:1100]
+    assert len(guest._room.download._blocks) <= 8_000_000 // 131072
+
+
 def test_the_movie_can_use_more_connections(pair, film):
     host, guest = pair
     room = guest._room
@@ -109,6 +129,80 @@ def test_either_side_controls_both(pair):
     guest.act("pause", 43.0)
     state = host.until(lambda e: not e["state"].playing)["state"]
     assert (state.position, state.actor, state.action) == (43, "guest", "pause")
+
+
+@pytest.mark.parametrize("who", ["host", "guest"])
+def test_either_side_chooses_the_audio_for_both(pair, who):
+    host, guest = pair
+    host.act("seek", 42.0)
+    host.act("play")
+    guest.until(lambda e: e["state"].count == 2)
+    host.ready(1), guest.ready(1)
+    host.until(lambda e: e["state"].running), guest.until(lambda e: e["state"].running)
+    (host if who == "host" else guest).act("audio", 1)
+    for person in pair:
+        state = person.until(lambda e: e["state"].audio == 1)["state"]
+        assert (state.epoch, state.count, state.actor, state.action) == (2, 3, who, "audio")
+        assert state.playing and not state.running and state.waiting == ("guest", "host")
+        assert 42 <= state.position < 45
+    assert host.latest["state"].position == guest.latest["state"].position
+    host.ready(2), guest.ready(2)
+    host.until(lambda e: e["state"].running), guest.until(lambda e: e["state"].running)
+
+
+def test_a_guest_who_joins_later_gets_the_chosen_audio(film, people):
+    host, guest = people(), people()
+    host.host(str(film))
+    invite = host.until(lambda e: "invite" in e)["invite"]
+    host.act("audio", 2)
+    host.until(lambda e: "state" in e and e["state"].audio == 2)
+    guest.join(invite)
+    assert guest.until(lambda e: "state" in e)["state"].audio == 2
+
+
+def test_older_guests_can_still_read_the_state(pair):
+    host, guest = pair
+    control, sent = host._room.guest.control, []
+    post = control.post
+    control.post = lambda **message: (sent.append(message), post(**message))
+    host.act("audio", 1)
+    guest.until(lambda e: e["state"].audio == 1)
+    message = next(m for m in sent if m["t"] == "state")
+    assert message["audio"] == 1
+    assert set(message["state"]) == {  # all that version 0.5 knows
+        "playing", "running", "position", "at", "epoch", "waiting", "actor", "action", "count"}
+
+
+def say(guest, **message):
+    """Something the app itself would never send."""
+    guest._loop.call_soon_threadsafe(lambda: guest._room.control.post(**message))
+
+
+def test_senseless_choices_are_ignored(pair):
+    host, guest = pair
+    before = host.latest["state"]
+    say(guest, t="act", n=1, action="audio")
+    say(guest, t="act", n=2, action="audio", position=None)
+    say(guest, t="act", n=3, action="subtitles", position=1)
+    say(guest, t="late", base=0, presses=[
+        [4, "audio", None], [5, "audio", -1], [6, "audio", float("nan")], [7, "subtitles", 1]])
+    say(guest, t="act", n=8, action="audio", position=1)  # still listening
+    state = host.until(lambda e: e["state"].audio is not None)["state"]
+    assert (state.audio, state.count, state.epoch) == (1, before.count + 1, before.epoch + 1)
+    assert "reconnecting" not in [data for name, data in guest.events if name == "connection"]
+
+
+@pytest.mark.parametrize("track", [-1, float("nan"), "one"])
+def test_an_impossible_track_ends_the_connection_and_changes_nothing(pair, monkeypatch, track):
+    monkeypatch.setattr("byte_stream.guest.SILENCE", 2)
+    host, guest = pair
+    host.act("audio", 1)
+    before = host.until(lambda e: e["state"].audio == 1)["state"]
+    say(guest, t="act", n=1, action="audio", position=track)
+    guest.until(lambda e: e["connection"] == "reconnecting")
+    guest.until(lambda e: e["connection"] == "connected")
+    time.sleep(0.5)
+    assert host.latest["state"] == before and guest.latest["state"].audio == 1
 
 
 def test_a_third_person_is_refused(pair, people, monkeypatch):
@@ -251,6 +345,34 @@ def test_the_host_pressing_something_during_a_break_stands(apart):
     guest.until(lambda e: e["state"].count == 2 and e["state"].position == 20 and not e["state"].playing)
     time.sleep(0.5)
     assert host.latest["state"].count == 2 and host.latest["state"].position == 20
+
+
+def test_audio_the_guest_chooses_during_a_break_counts_after_it(apart):
+    host, guest, cut, mend = apart
+    cut()
+    guest.act("seek", 50.0)
+    guest.act("audio", 1)
+    state = guest.until(lambda e: e["state"].audio == 1)["state"]
+    assert state.playing and state.position == 50 and state.epoch < 0
+    assert host.latest["state"].audio is None
+    mend()
+    state = host.until(lambda e: e["state"].audio == 1)["state"]
+    assert (state.playing, state.position, state.actor, state.count) == (True, 50, "guest", 3)
+    assert guest.until(lambda e: e["state"].count == 3)["state"].epoch == state.epoch
+    assert guest.latest["state"].audio == 1
+
+
+def test_audio_chosen_during_a_break_is_dropped_if_the_host_pressed_something(apart):
+    host, guest, cut, mend = apart
+    cut()
+    guest.act("audio", 1)
+    guest.until(lambda e: e["state"].audio == 1)
+    host.act("pause", 20.0)
+    mend()
+    state = guest.until(lambda e: e["state"].count == 2)["state"]
+    assert (state.audio, state.position, state.playing) == (None, 20, False)
+    time.sleep(0.5)
+    assert host.latest["state"].count == 2 and host.latest["state"].audio is None
 
 
 def test_presses_survive_a_break_so_long_that_the_guest_counted_as_gone(apart, monkeypatch):

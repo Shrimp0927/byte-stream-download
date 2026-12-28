@@ -218,8 +218,8 @@ def main(movie, shots):
         seen = guest.until(lambda s: s["home"], 5)
         check("guest goes home with a message", seen and seen["message"], seen and seen["message"])
         time.sleep(1)
-        # The killed guest could not clean up; that folder is cleared a day later.
-        check("its folder is gone", len(copies()) == len(before) - 1)
+        # The killed guest could not clean up; that folder is cleared a day later. In memory there is none.
+        check("its folder is gone", len(copies()) == max(0, len(before) - 1))
         shoot("7-closed")
         for name, app in (("host", host), ("guest", guest)):
             took = app.quit()

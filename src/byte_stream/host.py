@@ -2,7 +2,6 @@
 
 import asyncio
 import itertools
-import math
 import os
 import time
 from collections.abc import Callable
@@ -12,7 +11,7 @@ from . import __version__
 from . import code as codes
 from .download import BLOCK, MovieFile, block_length
 from .network import Control, Network, log, public, route, why
-from .playback import Playback
+from .playback import Playback, makes_sense
 
 SILENCE = 20  # seconds without a word before the friend counts as gone
 QUIET = 4  # seconds without a word before someone else may take the seat
@@ -82,8 +81,10 @@ class Host:
     def _broadcast(self) -> None:
         state = self.playback.state()
         if self.guest:
+            # Versions before 0.6 stumble over an audio track among the other fields.
+            fields = {name: value for name, value in vars(state).items() if name != "audio"}
             self.guest.control.post(
-                t="state", state=vars(state), acted=self._acted.get(self.guest.client, 0))
+                t="state", state=fields, audio=state.audio, acted=self._acted.get(self.guest.client, 0))
         self.emit("state", state)
 
     def _spawn(self, work) -> None:
@@ -176,10 +177,8 @@ class Host:
 
     def _handle(self, guest: Guest, message: dict) -> None:
         kind, position = message.get("t"), message.get("position")
-        if position is not None:
-            position = float(position)
-            if not math.isfinite(position) or position < 0:
-                raise ValueError("Bad position")
+        if position is not None and not makes_sense("seek", position):
+            raise ValueError("Bad position")
         if kind == "ping":
             guest.rtt = max(0.0, min(2.0, float(message["rtt"])))
             guest.control.post(t="pong", sent=message["sent"], time=time.time())
@@ -188,9 +187,9 @@ class Host:
                 self._route = now
                 log(f"Route: {now}")
                 self.emit("route", now)
-        elif kind == "act" and message["action"] in ("play", "pause", "seek"):
+        elif kind == "act":
             self._acted[guest.client] = int(message.get("n", 0))
-            if message["action"] != "seek" or position is not None:
+            if makes_sense(message["action"], position):
                 self.act(message["action"], position, "guest")
         elif kind == "late":
             self._late(guest, int(message["base"]), message["presses"])
@@ -207,9 +206,7 @@ class Host:
             if n <= self._acted.get(guest.client, 0):
                 continue
             self._acted[guest.client] = int(n)
-            known = action in ("play", "pause") or (action == "seek" and position is not None)
-            fine = position is None or (math.isfinite(position) and position >= 0)
-            if known and fine and not stands:
+            if makes_sense(action, position) and not stands:
                 self.playback.act("guest", action, position, self._lead())
         log(f"{len(presses)} late presses{', dropped for newer ones here' if stands else ''}")
         self._broadcast()  # which also says that we heard them
