@@ -20,7 +20,7 @@ from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtTest import QTest
 
-from byte_stream import app, guest, session
+from byte_stream import app, guest, reactions, session
 from local import LocalNetwork
 
 
@@ -115,7 +115,8 @@ class Driver(QObject):
             note=page.note.text() if page.note.isVisible() else "",
             hold=page.hold.text() if page.hold.isVisible() else "",
             audio=self.audio(), subtitle=window.movie._sink.subtitleText(),
-            choice=page.tracks.isVisible(),
+            choice=page.tracks.isVisible(), emotes=[
+                (emote.name, emote.mine) for emote in page.findChildren(reactions.Emote)],
             buffer=[window.buffer.ahead, window.buffer.complete, window.buffer.speed],
         )
 

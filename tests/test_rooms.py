@@ -205,6 +205,28 @@ def test_an_impossible_track_ends_the_connection_and_changes_nothing(pair, monke
     assert host.latest["state"] == before and guest.latest["state"].audio == 1
 
 
+def test_emotes_reach_the_other_side_and_change_nothing(pair):
+    host, guest = pair
+    before = host.latest["state"]
+    host.emote("fire"), guest.emote("clap")
+    assert guest.until(lambda e: "emote" in e)["emote"] == "fire"
+    assert host.until(lambda e: "emote" in e)["emote"] == "clap"
+    say(guest, t="emote", name=["x"] * 999)
+    assert len(host.until(lambda e: e["emote"] != "clap")["emote"]) == 20
+    assert host.latest["state"] == before
+
+
+def test_an_emote_during_a_break_is_dropped(apart):
+    host, guest, cut, mend = apart
+    cut()
+    guest.emote("wow")
+    mend()
+    guest.until(lambda e: e["connection"] == "connected")
+    guest.emote("fire")
+    host.until(lambda e: "emote" in e)
+    assert [data for name, data in host.events if name == "emote"] == ["fire"]
+
+
 def test_a_third_person_is_refused(pair, people, monkeypatch):
     monkeypatch.setattr("byte_stream.guest.CRASH_NOTICED", 1)
     host, guest = pair

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
@@ -36,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, tracks
+from . import __version__, reactions, tracks
 from .software_player import HttpFile, SoftwarePlayer
 from .sync import Buffer, Follower, Player, State
 
@@ -72,6 +73,7 @@ QLineEdit { border: 1px solid #3a3a42; border-radius: 8px; background: #111113; 
 #icon, #friend { border: none; background: transparent; padding: 8px; }
 #icon:hover, #friend:hover { background: #33ffffff; }
 #pill { background: #cc000000; border-radius: 16px; padding: 8px 18px; }
+#emotes { background: #cc000000; border-radius: 14px; }
 #invite { background: #1d1d21; border: 1px solid #3a3a42; border-radius: 14px; }
 #invite #strong { font-size: 20px; font-weight: 600; }
 QSlider { background: transparent; min-height: 24px; }
@@ -106,6 +108,9 @@ ICONS = {
     'fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>',
     "muted": '<path d="M3 9v6h4l5 5V4L7 9z"/><path d="M16 9.5l5 5M21 9.5l-5 5" '
     'stroke="#fff" stroke-width="2" stroke-linecap="round"/>',
+    "emotes": '<circle cx="12" cy="12" r="9" fill="none" stroke="#fff" stroke-width="2"/>'
+    '<circle cx="8.8" cy="10" r="1.3"/><circle cx="15.2" cy="10" r="1.3"/>'
+    '<path d="M7.8 14a4.8 4.8 0 0 0 8.4 0" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>',
     "tracks": '<path d="M4 4.5h16v12h-9l-4 4v-4H4z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>'
     '<path d="M7.5 9h9M7.5 12.5h5" stroke="#fff" stroke-width="2"/>',
     "expand": '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="#fff" stroke-width="2"/>',
@@ -642,6 +647,8 @@ class PlayerPage(QWidget):
         self.time = label("0:00")
         self.seek = Bar()
         self.duration = label("0:00")
+        self.emotes = icon_button("Emotes (1 to 8)")
+        self.emotes.setIcon(icon("emotes"))
         self.tracks = icon_button("Audio and subtitles")
         self.tracks.setIcon(icon("tracks"))
         self.tracks.hide()  # until there is something to choose
@@ -654,12 +661,22 @@ class PlayerPage(QWidget):
         self.full = icon_button("Full screen (F)")
         self.bottom = QFrame(objectName="bottom")
         line = QHBoxLayout(self.bottom, contentsMargins=QMargins(12, 32, 12, 8), spacing=10)
-        for widget in (self.play, self.time, self.seek, self.duration, self.tracks, self.mute, self.volume, self.full):
+        for widget in (self.play, self.time, self.seek, self.duration, self.emotes, self.tracks, self.mute, self.volume, self.full):
             line.addWidget(widget, 1 if widget is self.seek else 0)
         for bar in (self.top, self.bottom):
             policy = bar.sizePolicy()
             policy.setRetainSizeWhenHidden(True)
             bar.setSizePolicy(policy)
+
+        self.picker = QFrame(objectName="emotes")
+        self.picker.hide()
+        line = QHBoxLayout(self.picker, contentsMargins=QMargins(8, 4, 8, 4), spacing=2)
+        self.picks: dict[str, QPushButton] = {}
+        for number, (name, text) in enumerate(reactions.EMOTES.items(), 1):
+            self.picks[name] = icon_button(f"{text} ({number})")
+            self.picks[name].setIcon(QIcon(reactions.picture(name)))
+            self.picks[name].setIconSize(QSize(32, 32))
+            line.addWidget(self.picks[name])
 
         self.note = label(name="pill")
         self.hold = label(name="pill")
@@ -694,6 +711,7 @@ class PlayerPage(QWidget):
         stack.addSpacing(12)
         stack.addWidget(self.hold, alignment=Qt.AlignHCenter)
         stack.addStretch()
+        stack.addWidget(self.picker, alignment=Qt.AlignRight)
         stack.addWidget(self.bottom)
 
         layers = QGridLayout(self, contentsMargins=QMargins())
@@ -748,6 +766,9 @@ class MainWindow(QMainWindow):
         page.play.clicked.connect(self._toggle_play)
         page.seek.dragged.connect(lambda ms: page.time.setText(clock(ms / 1000)))
         page.seek.chosen.connect(lambda ms: self._seek(ms / 1000))
+        page.emotes.clicked.connect(lambda: page.picker.setVisible(page.picker.isHidden()))
+        for name, pick in page.picks.items():
+            pick.clicked.connect(lambda _on, name=name: self._emote(name))
         page.tracks.clicked.connect(self._choose_tracks)
         page.mute.clicked.connect(self._toggle_mute)
         page.volume.dragged.connect(self._set_volume)
@@ -759,6 +780,7 @@ class MainWindow(QMainWindow):
             Qt.Key_F: self._toggle_full,
             Qt.Key_M: self._toggle_mute,
             Qt.Key_Escape: lambda: self.isFullScreen() and self._toggle_full(),
+            **{Qt.Key(Qt.Key_1 + n): partial(self._emote, name) for n, name in enumerate(reactions.EMOTES)},
         }.items():
             QShortcut(QKeySequence(key), page, action, autoRepeat=False)
 
@@ -810,7 +832,12 @@ class MainWindow(QMainWindow):
         self.friend_here = False
         self.connected = True
         self.relayed = False
-        self.shares_audio = True  # not with a friend who has an older version
+        self.their_version = version_number(__version__)
+        self._emote_time = 0.0
+        self.page.picker.hide()
+        for emote in self.page.findChildren(reactions.Emote):
+            emote.setParent(None)
+            emote.deleteLater()
         self._aim: float | None = None  # where we asked to go, until the room answers
         self._aim_time = 0.0
         self._holding_since = 0.0
@@ -911,9 +938,17 @@ class MainWindow(QMainWindow):
         self._show_friend()
 
     def _on_version(self, theirs: str) -> None:
-        self.shares_audio = version_number(theirs) >= (0, 6)
+        self.their_version = version_number(theirs)
         if theirs != __version__:
             self._note(f"Your friend has version {theirs} and you have {__version__}. It works best with the same one.", 8)
+
+    @property
+    def shares_audio(self) -> bool:
+        return self.their_version >= (0, 6)
+
+    @property
+    def shares_emotes(self) -> bool:
+        return self.their_version >= (0, 7)
 
     def _on_connection(self, status: str) -> None:
         self.connected = self.friend_here = status == "connected"
@@ -980,6 +1015,25 @@ class MainWindow(QMainWindow):
 
     def _skip(self, seconds: float) -> None:
         self._seek((self.movie.position if self._aim is None else self._aim) + seconds)
+
+    def _emote(self, name: str) -> None:
+        if not self.friend_here:
+            return self._note("Your friend isn't here to see that")
+        if not self.shares_emotes:
+            return self._note("Your friend needs to update Byte Stream to see emotes")
+        if time.monotonic() - self._emote_time >= reactions.GAP:
+            self._emote_time = time.monotonic()
+            self.session.emote(name)
+            self._show_emote(name, mine=True)
+
+    def _on_emote(self, name) -> None:
+        self._show_emote(name, mine=False)
+
+    def _show_emote(self, name, mine: bool) -> None:
+        # The friend may have a newer version, with emotes we don't know.
+        shown = self.page.findChildren(reactions.Emote)
+        if name in reactions.EMOTES and sum(emote.mine == mine for emote in shown) < reactions.MOST:
+            reactions.Emote(self.page, name, mine)
 
     def _choose_tracks(self) -> None:
         menu, found = self.page.menu, self.movie.tracks
@@ -1094,6 +1148,7 @@ class MainWindow(QMainWindow):
             or page.seek.isSliderDown()
             or page.volume.isSliderDown()
             or page.bottom.underMouse()
+            or page.picker.underMouse()
             or page.menu.isVisible()
             or page.leave.underMouse()
             or page.friend.underMouse()
@@ -1101,6 +1156,8 @@ class MainWindow(QMainWindow):
         if busy != page.top.isVisible():
             page.top.setVisible(busy)
             page.bottom.setVisible(busy)
+            if not busy:
+                page.picker.hide()
             self.setCursor(Qt.ArrowCursor if busy else Qt.BlankCursor)
 
     def _show_friend(self) -> None:

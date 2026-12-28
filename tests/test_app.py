@@ -78,6 +78,9 @@ class FakeSession:
     def stall(self, epoch, position):
         self.calls.append(("stall", position))
 
+    def emote(self, name):
+        self.calls.append(("emote", name))
+
     def leave(self):
         self.calls.append(("leave", None))
 

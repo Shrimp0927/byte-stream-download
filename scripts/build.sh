@@ -11,7 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 uv build --quiet --wheel --out-dir "$work/wheel" "$root"
-for file in app.py session.py software_player.py sync.py icon.svg; do
+for file in app.py session.py software_player.py sync.py icon.svg emotes/laugh.png; do
   unzip -l "$work"/wheel/*.whl | grep -q " byte_stream/$file\$" || { echo "The wheel has no $file" >&2; exit 1; }
 done
 

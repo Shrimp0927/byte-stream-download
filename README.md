@@ -33,6 +33,7 @@ When there's a newer version, an Update button shows up on the first screen. It 
 
 - **MP4 and MKV movies work**, with H.264, H.265, VP9 or AV1 video.
 - **You can choose the language.** If the movie has more than one audio track, or subtitles, there's a speech bubble next to the volume. The audio changes for both of you, and subtitles only show for whoever turns them on. Their fonts and colors aren't kept, and picture subtitles, which are common in Blu-ray copies, can't be shown.
+- **You can send emotes.** Click the face next to the volume, or press 1 to 8. They float up on both screens and take next to no bandwidth.
 - **The upload speed of whoever has the movie matters most.** It must be higher than the movie's bitrate. For example, a 2-hour movie that is 4 GB needs about 4.5 Mbps, so an upload speed of 10 Mbps is comfortable and 3 Mbps will keep stopping to load. A speed test website shows your upload speed.
 - **You both need to be online**, with Byte Stream open, the whole time.
 - **The connection is encrypted and goes directly between your computers.** Public servers run by iroh, the networking library, help the two computers find each other. If a direct connection can't be made, the movie passes through those servers, still encrypted, and may be slower.
@@ -50,6 +51,10 @@ When there's a newer version, an Update button shows up on the first screen. It 
 ## Uninstall
 
 Run `uninstall.sh` the same way as `install.sh`. It removes the app and everything the installer downloaded.
+
+## Thanks
+
+The emotes are from Google's [Noto Emoji](https://github.com/googlefonts/noto-emoji), under the Apache License 2.0.
 
 ## For developers
 

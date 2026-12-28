@@ -162,6 +162,9 @@ class Guest:
         self.emit("buffer", self.download.buffer())
         self._post(t="stall", epoch=epoch, position=position)
 
+    def emote(self, name: str) -> None:
+        self._post(t="emote", name=name)
+
     def _post(self, **message) -> None:
         if self.control:
             self.control.post(**message)
@@ -263,6 +266,8 @@ class Guest:
             self._state = State(**fields, audio=audio if type(audio) is int and audio >= 0 else None)
             self._seen = self._state.count
             self._emit_state()
+        elif message["t"] == "emote":
+            self.emit("emote", str(message["name"])[:20])
         elif message["t"] == "pong":
             self._clock(message["sent"], message["time"])
 

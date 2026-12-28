@@ -155,6 +155,14 @@ def main(movie, shots):
         time.sleep(1)
         measure("after play", 4)
         shoot("4-running", at=time.time() + 0.3)
+        host.ask("key", name="1"), guest.ask("key", name="7")
+        for name, app, mine, theirs in (("host", host, "laugh", "fire"), ("guest", guest, "fire", "laugh")):
+            check(f"{name} sees both emotes", app.until(
+                lambda s: sorted(s["emotes"]) == sorted([[mine, True], [theirs, False]]), 1.5))
+        for _ in range(12):
+            host.ask("key", name="1"), guest.ask("key", name="7")
+        shoot("4-emotes", at=time.time() + 0.6)
+        measure("with many emotes", 2)
         guest.ask("click", what="page.play")
         same_picture("guest paused", 1)
         shoot("5-paused")

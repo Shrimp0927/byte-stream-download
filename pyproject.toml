@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "byte-stream"
-version = "0.6.0"
+version = "0.7.0"
 description = "Watch a movie with a friend, in sync, straight from your computer to theirs."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"

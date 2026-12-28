@@ -47,6 +47,9 @@ class Session:
     def stall(self, epoch: int, position: float) -> None:
         self._call(self._tell, "stall", epoch, position)
 
+    def emote(self, name: str) -> None:
+        self._call(self._tell, "emote", name)
+
     def close(self) -> None:
         if self._loop.is_closed():
             return

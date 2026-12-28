@@ -75,6 +75,10 @@ class Host:
         if self.playback.stall(who, epoch, position):
             self._broadcast()
 
+    def emote(self, name: str) -> None:
+        if self.guest:
+            self.guest.control.post(t="emote", name=name)
+
     def _lead(self) -> float:
         return min(0.5, self.guest.rtt / 2 + 0.05) if self.guest else 0
 
@@ -191,6 +195,8 @@ class Host:
             self._acted[guest.client] = int(message.get("n", 0))
             if makes_sense(message["action"], position):
                 self.act(message["action"], position, "guest")
+        elif kind == "emote":
+            self.emit("emote", str(message["name"])[:20])
         elif kind == "late":
             self._late(guest, int(message["base"]), message["presses"])
         elif kind == "ready":
